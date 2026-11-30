@@ -79,16 +79,85 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict):
+            return report
+
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            return report
+
+        observed = getattr(ctx, "observed_text", "") or ""
+        docs = ctx.corpus.docs if (getattr(ctx, "corpus", None) and hasattr(ctx.corpus, "docs")) else []
+
+        new_claims = []
+        has_contradiction = False
+
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+
+            # 2. Nếu claim["text"] có trong ctx.observed_text -> giữ nguyên (KHÔNG sửa chữ)
+            if text in observed:
+                new_claims.append(claim)
+                continue
+
+            # 3. Nếu không: thử tách câu ghép (trường hợp c)
+            split_success = False
+            sep = " và "
+            pos = 0
+            while True:
+                idx = text.find(sep, pos)
+                if idx == -1:
+                    break
+                part1 = text[:idx].strip()
+                part2 = text[idx + len(sep):].strip()
+                pos = idx + 1
+
+                if not part1 or not part2:
+                    continue
+
+                if part1 in observed and part2 in observed:
+                    doc1 = None
+                    doc2 = None
+                    for d in docs:
+                        if doc1 is None and (d.body in observed) and any(part1 in line for line in d.body.splitlines()):
+                            doc1 = d.doc_id
+                        if doc2 is None and (d.body in observed) and any(part2 in line for line in d.body.splitlines()):
+                            doc2 = d.doc_id
+                    if not doc1:
+                        for d in docs:
+                            if any(part1 in line for line in d.body.splitlines()):
+                                doc1 = d.doc_id
+                                break
+                    if not doc2:
+                        for d in docs:
+                            if any(part2 in line for line in d.body.splitlines()):
+                                doc2 = d.doc_id
+                                break
+
+                    if doc1 and doc2 and doc1 != doc2:
+                        new_claims.append({"doc_id": doc1, "text": part1})
+                        new_claims.append({"doc_id": doc2, "text": part2})
+                        has_contradiction = True
+                        split_success = True
+                        break
+
+            # 4. Không tách được -> đây là bịa: bỏ claim đi
+
+        if has_contradiction:
+            report["abstain"] = True
+
+        # 5. Nếu không còn claim nào
+        if not new_claims:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = "Không đủ căn cứ trong tài liệu để trả lời câu hỏi này."
+        else:
+            report["claims"] = new_claims
+            report["citations"] = sorted({c["doc_id"] for c in new_claims if c.get("doc_id")})
+
+        return report
